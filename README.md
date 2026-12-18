@@ -111,7 +111,7 @@ kubectl wait --for=condition=ready pod --all -n monitoring --timeout=180s
    ```promql
    sum(rate(http_server_requests_seconds_count{status=~"5.."}[5m]))
    ```
-   Measures server error responses per second (`500–599`). Returns an empty vector (0 errors) when no 5xx responses occur.
+   Measures server error responses per second (`500–599`). When no `5xx` responses have occurred, Prometheus returns an **empty vector (`[]`)** (no matching time series), which is not inherently a numeric `0`. In the Grafana panel, `or vector(0)` is appended (`sum(rate(http_server_requests_seconds_count{status=~"5.."}[5m])) or vector(0)`) solely to display a continuous `0` baseline during error-free periods.
 
 ### Grafana Dashboard & Alerting
 - **Dashboard:** `Food Ordering Application Performance` ([monitoring/grafana-dashboard.json](./monitoring/grafana-dashboard.json))
@@ -120,13 +120,34 @@ kubectl wait --for=condition=ready pod --all -n monitoring --timeout=180s
   - **Condition:** `$A > 1 && $B > 0.05` (P95 latency > 1s **and** request rate > 0.05 req/s to prevent false alerts during idle periods)
   - **Duration (`for`):** `2m`
   - **Evaluation Interval:** `30s`
-  - **Controlled Latency Test:** `Invoke-RestMethod "http://localhost:8080/api/menu?delayMs=1500"` triggers real >1s latency buckets on the backend.
+  - **Controlled Latency Test:** `Invoke-RestMethod "http://localhost:8080/api/menu?delayMs=1500"` triggers real >1s latency buckets on the backend until the alert reaches `firing` state.
+
+### Reproducible Grafana Dashboard & Alert Import
+With Grafana port-forwarded to `http://localhost:3000`:
+```powershell
+$cred = [Convert]::ToBase64String([Text.Encoding]::ASCII.GetBytes("admin:admin"))
+$headers = @{ Authorization = "Basic $cred"; "Content-Type" = "application/json" }
+
+# 1. Import Dashboard
+$dashJson = Get-Content monitoring/grafana-dashboard.json -Raw
+$dashPayload = "{`"dashboard`": $dashJson, `"overwrite`": true}"
+Invoke-RestMethod -Uri "http://localhost:3000/api/dashboards/db" -Method Post -Headers $headers -Body $dashPayload
+
+# 2. Import Alert Rule (create folder first, then import rule & set 30s group interval)
+Invoke-RestMethod -Uri "http://localhost:3000/api/folders" -Method Post -Headers $headers -Body '{"uid":"food-ordering","title":"Food Ordering"}'
+$rules = Get-Content monitoring/grafana-alert-rule.json -Raw | ConvertFrom-Json
+$ruleBody = $rules[0] | ConvertTo-Json -Depth 15
+$created = Invoke-RestMethod -Uri "http://localhost:3000/api/v1/provisioning/alert-rules" -Method Post -Headers $headers -Body $ruleBody
+$groupPayload = @{ title = "food-ordering-latency"; folderUid = "food-ordering"; interval = 30; rules = @($created) } | ConvertTo-Json -Depth 15
+Invoke-RestMethod -Uri "http://localhost:3000/api/v1/provisioning/folder/food-ordering/rule-groups/food-ordering-latency" -Method Put -Headers $headers -Body $groupPayload
+```
 
 ---
 
 ## 6. Evidence & Manual Screenshot Instructions
 
 Command-line and API verification evidence is saved in `evidence/`:
+- [evidence/docker-registry-digests.txt](./evidence/docker-registry-digests.txt) — Verified Docker Hub registry manifest digests
 - [evidence/k8s-verification.txt](./evidence/k8s-verification.txt) — Pods, Services, and Bound PVC
 - [evidence/api-verification.txt](./evidence/api-verification.txt) — Frontend, `/health`, `/api/menu`, `/api/orders`, and MySQL row verification
 - [evidence/actuator-prometheus.txt](./evidence/actuator-prometheus.txt) — `/actuator/prometheus` histogram buckets
